@@ -1,0 +1,104 @@
+#!/bin/sh
+#
+# pcmon 开机自启 + 守护
+#
+# 开机时 /etc/init.d/rcS 按文件名顺序执行 S??* 脚本。S99pcmon 排在
+# S99luckfoxconfigload（打开 SPI）和 S99overlay（加载 fbtft）之后。
+#
+# 后端：有 /dev/fb0（fbtft overlay 加载成功）就用 -b fb，否则用 -b spi。
+# 每次拉起 pcmon 时都重新判断。
+#
+# 守护：一个后台 shell 循环负责运行 pcmon，pcmon 退出（崩溃、被杀、屏幕打开失败）
+# 后等 2 秒再拉起来，并在日志里记下退出码。
+#
+# 日志在 /tmp（内存盘），不写 flash；超过 256KB 时启动前轮转一次。
+# 板子没有 RTC，date 是 1970 年，所以日志里记的是开机秒数。
+#
+# 用法：/etc/init.d/S99pcmon {start|stop|restart|status}
+
+DAEMON=/usr/bin/pcmon
+ARGS=""
+LOG=/tmp/pcmon.log
+PIDFILE=/var/run/pcmon_supervisor.pid
+LOG_MAX=262144
+
+uptime_s() {
+	cut -d' ' -f1 /proc/uptime
+}
+
+supervise() {
+	while true; do
+		if [ -e /dev/fb0 ]; then backend=fb; else backend=spi; fi
+		echo "[$(uptime_s)s] supervisor: 启动 pcmon（-b $backend）" >>"$LOG"
+		$DAEMON -b $backend $ARGS >>"$LOG" 2>&1
+		code=$?
+		echo "[$(uptime_s)s] supervisor: pcmon 退出，退出码 $code，2 秒后重启" >>"$LOG"
+		sleep 2
+	done
+}
+
+is_running() {
+	[ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null
+}
+
+start() {
+	if is_running; then
+		echo "pcmon 已在运行（守护进程 PID $(cat "$PIDFILE")）"
+		return 0
+	fi
+	[ -x "$DAEMON" ] || { echo "找不到 $DAEMON"; return 1; }
+	if [ -f "$LOG" ] && [ "$(wc -c <"$LOG")" -gt $LOG_MAX ]; then
+		mv "$LOG" "$LOG.old"
+	fi
+	# 后台运行守护循环，和当前终端完全脱离。
+	# 注意不能写成 "supervise </dev/null >/dev/null 2>&1 &"：BusyBox ash 给函数调用
+	# 加重定向时，会把原来的 stdout/stderr 备份到 fd 10 以上，后台子 shell 会继承这些
+	# 备份，一直占着 ssh 会话的管道，导致 ssh 远程执行 start 后卡住不返回。
+	# 在子 shell 里用 exec 做永久重定向就没有备份 fd。
+	(
+		exec </dev/null >/dev/null 2>&1
+		supervise
+	) &
+	echo $! >"$PIDFILE"
+	echo "pcmon 已启动（守护进程 PID $!，日志 $LOG）"
+}
+
+stop() {
+	# 先停守护循环，否则它会马上把 pcmon 再拉起来
+	if is_running; then
+		kill "$(cat "$PIDFILE")"
+	fi
+	rm -f "$PIDFILE"
+	# SIGTERM 让 pcmon 正常退出（关背光、关 socket）
+	killall pcmon 2>/dev/null
+	i=0
+	while pidof pcmon >/dev/null && [ $i -lt 30 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	if pidof pcmon >/dev/null; then
+		echo "pcmon 3 秒内没退出，强制结束"
+		killall -9 pcmon
+	fi
+	echo "pcmon 已停止"
+}
+
+status() {
+	if is_running; then
+		echo "守护进程运行中（PID $(cat "$PIDFILE")），pcmon PID: $(pidof pcmon || echo 无)"
+	else
+		echo "pcmon 未运行"
+		return 1
+	fi
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart) stop; start ;;
+status) status ;;
+*)
+	echo "用法: $0 {start|stop|restart|status}"
+	exit 1
+	;;
+esac

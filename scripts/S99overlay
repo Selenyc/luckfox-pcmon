@@ -1,0 +1,79 @@
+#!/bin/sh
+#
+# 开机加载 ST7789 的设备树 overlay，让内核 fbtft 驱动接管屏幕（生成 /dev/fb0）
+#
+# 顺序：rcS 按文件名排序执行，S99luckfoxconfigload（打开 SPI、启用 spidev）
+#   < S99overlay（本脚本，关掉 spidev、加上 st7789 节点）< S99pcmon
+# 关机时 rcK 倒序执行 stop，pcmon 先停，再撤掉 overlay。
+#
+# 用 configfs 动态加载，只改内存里的设备树，不写 flash。
+# 不想用 fb：删掉 $DTBO 重启，或者手动 "S99overlay stop; S99pcmon restart"，
+# pcmon 看到没有 /dev/fb0 会自动用 spi 后端。
+#
+# 用法：/etc/init.d/S99overlay {start|stop|status}
+
+DTBO=/etc/pcmon/st7789-fbtft.dtbo
+OVL=/sys/kernel/config/device-tree/overlays/pcmon-st7789
+LOG=/tmp/pcmon.log
+# overlay 里写死的 GPIO1 phandle，必须和当前设备树一致
+GPIO1_NODE=/proc/device-tree/pinctrl/gpio@ff530000
+GPIO1_PHANDLE=00000036
+
+log() {
+	echo "[$(cut -d' ' -f1 /proc/uptime)s] overlay: $*" | tee -a "$LOG"
+}
+
+start() {
+	[ -f "$DTBO" ] || { log "没有 $DTBO，跳过（pcmon 用 spi 后端）"; return 0; }
+	[ -d "$OVL" ] && { log "已加载"; return 0; }
+
+	ph=$(od -An -tx1 "$GPIO1_NODE/phandle" 2>/dev/null | tr -d ' \n')
+	if [ "$ph" != "$GPIO1_PHANDLE" ]; then
+		log "GPIO1 的 phandle 是 '$ph'，不是 $GPIO1_PHANDLE（固件变了？），不加载"
+		return 1
+	fi
+
+	mkdir "$OVL" && cat "$DTBO" >"$OVL/dtbo" && echo 1 >"$OVL/status"
+	if [ "$(cat "$OVL/status" 2>/dev/null)" != "1" ]; then
+		log "加载失败，撤回"
+		rmdir "$OVL" 2>/dev/null
+		return 1
+	fi
+
+	# 驱动 probe 是异步的，最多等 3 秒
+	i=0
+	while [ ! -e /dev/fb0 ] && [ $i -lt 30 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	if [ ! -e /dev/fb0 ]; then
+		log "overlay 已加载但没有出现 /dev/fb0，看 dmesg | grep fb_st7789"
+		return 1
+	fi
+
+	# 内核会自动把文字控制台（fbcon）接到 fb0 上，它会在屏幕上画光标，跟 pcmon 抢屏幕，解绑掉
+	for v in /sys/class/vtconsole/vtcon*; do
+		grep -q "frame buffer" "$v/name" 2>/dev/null && echo 0 >"$v/bind"
+	done
+	log "已加载，/dev/fb0 就绪"
+}
+
+stop() {
+	if [ -d "$OVL" ]; then
+		rmdir "$OVL" && log "已撤回，spidev 恢复"
+	fi
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart) stop; start ;;
+status)
+	if [ -d "$OVL" ]; then echo "已加载（status=$(cat "$OVL/status")）"; else echo "未加载"; fi
+	ls /dev/fb0 /dev/spidev0.0 2>/dev/null
+	;;
+*)
+	echo "用法: $0 {start|stop|restart|status}"
+	exit 1
+	;;
+esac

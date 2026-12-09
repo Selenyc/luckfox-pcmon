@@ -1,0 +1,45 @@
+/*
+ * st7789-fbtft.dts - 设备树 overlay：把 ST7789 屏交给内核 fbtft 驱动，生成 /dev/fb0
+ *
+ * 开机由 /etc/init.d/S99overlay 通过 configfs 动态加载，不改 flash 里的设备树；
+ * 删掉 /etc/pcmon/st7789-fbtft.dtbo 再重启，就回到 spidev（pcmon 自动改用 spi 后端）。
+ *
+ * 编译（板子上有 dtc）：dtc -q -I dts -O dtb -o st7789-fbtft.dtbo st7789-fbtft.dts
+ *
+ * 注意：板子的设备树没有 __symbols__，不能用 &gpio1 这种标签引用，
+ * 只能直接写 phandle 数字。0x36 是 /pinctrl/gpio@ff530000（GPIO1）的 phandle，
+ * 换了固件这个数字可能会变，S99overlay 加载前会检查。
+ */
+/dts-v1/;
+/plugin/;
+
+/* 官方的 spi0m0 overlay 把 spidev@0 打开了，占着片选 0，先关掉 */
+&{/spi@ff500000/spidev@0} {
+	status = "disabled";
+};
+
+&{/spi@ff500000} {
+	st7789@0 {
+		compatible = "sitronix,st7789v"; /* 匹配内核里的 fb_st7789v 驱动 */
+		reg = <0>;                       /* 片选 0 */
+		spi-max-frequency = <10000000>;
+		buswidth = <8>;
+		fps = <30>;                      /* deferred io 最多每秒刷 30 次 */
+		rotate = <0>;
+		dc-gpios = <0x36 20 0>;          /* GPIO1_C4 = gpio52，高电平有效 */
+		reset-gpios = <0x36 21 1>;       /* GPIO1_C5 = gpio53，低电平复位 */
+		led-gpios = <0x36 24 0>;         /* GPIO1_D0 = gpio56，背光 */
+
+		/*
+		 * 自定义初始化序列，替换驱动自带的。
+		 * 驱动自带的序列里有 INVON（显示反色），这块屏需要 INVOFF，否则白显示成黑。
+		 * 格式：0x01000000|命令，0x02000000|延时毫秒，其余是上一条命令的参数。
+		 */
+		init = <0x01000001 0x02000096    /* SWRESET，等 150ms */
+			0x01000011 0x02000078    /* SLPOUT，等 120ms */
+			0x0100003a 0x55          /* COLMOD = RGB565 */
+			0x01000020               /* INVOFF */
+			0x01000013               /* NORON */
+			0x01000029 0x02000014>;  /* DISPON，等 20ms */
+	};
+};

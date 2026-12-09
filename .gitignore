@@ -1,0 +1,21 @@
+# 板子端编译产物
+board/pcmon
+board/tests/test_protocol
+board/tests/test_history
+board/tests/test_alarm
+board/tests/test_monitor
+board/tests/test_display
+*.exe
+*.o
+
+# 电脑端
+__pycache__/
+*.pyc
+pc/.venv/
+
+# 运行日志
+logs/
+*.log
+
+# 备份文件
+*.bak*
