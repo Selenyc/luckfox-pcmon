@@ -9,9 +9,11 @@
 # 每次拉起 pcmon 时都重新判断。
 #
 # 守护：一个后台 shell 循环负责运行 pcmon，pcmon 退出（崩溃、被杀、屏幕打开失败）
-# 后等 2 秒再拉起来，并在日志里记下退出码。
+# 后等 2 秒再拉起来，并在日志里记下退出码。pcmon 自己的进程号记在
+# /var/run/pcmon.pid，stop 时按这个号精准停，不 killall。
 #
-# 日志在 /tmp（内存盘），不写 flash；超过 256KB 时启动前轮转一次。
+# 日志在 /var/log/pcmon（root 专用目录，权限 700），不再用 /tmp 这种谁都能写的固定路径；
+# 超过 256KB 时启动前轮转一次。
 # 板子没有 RTC，date 是 1970 年，所以日志里记的是开机秒数。
 #
 # 用法：/etc/init.d/S99pcmon {start|stop|restart|status}
@@ -22,8 +24,12 @@ if [ -z "$LISTEN_IP" ] && [ -r /etc/pcmon/listen-ip ]; then
 	IFS= read -r LISTEN_IP </etc/pcmon/listen-ip
 fi
 LISTEN_IP=${LISTEN_IP:-172.32.0.93}
-LOG=/tmp/pcmon.log
+LOGDIR=/var/log/pcmon
+LOG=$LOGDIR/pcmon.log
 PIDFILE=/var/run/pcmon_supervisor.pid
+DAEMON_PIDFILE=/var/run/pcmon.pid
+# stop() 先建这个标记再杀守护循环：守护循环每次拉起 pcmon 前都看一眼，标记在就不再拉
+STOPFLAG=/var/run/pcmon.stop
 LOG_MAX=262144
 
 uptime_s() {
@@ -32,10 +38,22 @@ uptime_s() {
 
 supervise() {
 	while true; do
+		if [ -f "$STOPFLAG" ]; then
+			echo "[$(uptime_s)s] supervisor: 收到停止请求，退出" >>"$LOG"
+			exit 0
+		fi
 		if [ -e /dev/fb0 ]; then backend=fb; else backend=spi; fi
 		echo "[$(uptime_s)s] supervisor: 启动 pcmon（-b $backend -a $LISTEN_IP）" >>"$LOG"
-		"$DAEMON" -b "$backend" -a "$LISTEN_IP" >>"$LOG" 2>&1
+		"$DAEMON" -b "$backend" -a "$LISTEN_IP" >>"$LOG" 2>&1 &
+		child=$!
+		echo "$child" >"$DAEMON_PIDFILE"
+		wait "$child"
 		code=$?
+		rm -f "$DAEMON_PIDFILE"
+		if [ -f "$STOPFLAG" ]; then
+			echo "[$(uptime_s)s] supervisor: 收到停止请求，退出" >>"$LOG"
+			exit 0
+		fi
 		echo "[$(uptime_s)s] supervisor: pcmon 退出，退出码 $code，2 秒后重启" >>"$LOG"
 		sleep 2
 	done
@@ -45,12 +63,34 @@ is_running() {
 	[ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null
 }
 
+# 确认这个进程号现在真的是 pcmon（号可能已经被别的进程复用）
+is_pcmon() {
+	[ "$(cat "/proc/$1/comm" 2>/dev/null)" = "pcmon" ] && return 0
+	cmd=$(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null)
+	case "${cmd%% *}" in
+	pcmon | */pcmon) return 0 ;;
+	esac
+	return 1
+}
+
+# 读 /var/run/pcmon.pid 里的进程号，并确认它真的是 pcmon
+daemon_pid() {
+	[ -f "$DAEMON_PIDFILE" ] || return 1
+	pid=$(cat "$DAEMON_PIDFILE" 2>/dev/null)
+	[ -n "$pid" ] || return 1
+	kill -0 "$pid" 2>/dev/null || return 1
+	is_pcmon "$pid" || return 1
+	echo "$pid"
+}
+
 start() {
 	if is_running; then
 		echo "pcmon 已在运行（守护进程 PID $(cat "$PIDFILE")）"
 		return 0
 	fi
 	[ -x "$DAEMON" ] || { echo "找不到 $DAEMON"; return 1; }
+	mkdir -p -m 700 "$LOGDIR" || { echo "建不了 $LOGDIR"; return 1; }
+	rm -f "$STOPFLAG"
 	if [ -f "$LOG" ] && [ "$(wc -c <"$LOG")" -gt $LOG_MAX ]; then
 		mv "$LOG" "$LOG.old"
 	fi
@@ -68,28 +108,33 @@ start() {
 }
 
 stop() {
-	# 先停守护循环，否则它会马上把 pcmon 再拉起来
+	# 先立停止标记再停守护循环，否则它会马上把 pcmon 再拉起来
+	: >"$STOPFLAG"
 	if is_running; then
-		kill "$(cat "$PIDFILE")"
+		kill "$(cat "$PIDFILE")" 2>/dev/null
 	fi
 	rm -f "$PIDFILE"
-	# SIGTERM 让 pcmon 正常退出（关背光、关 socket）
-	killall pcmon 2>/dev/null
+
+	# 只按 /var/run/pcmon.pid 里记的进程号停 pcmon，不 killall：
+	# 板上可能有别的东西也在跑，进程号还可能已经被别的进程复用
 	i=0
-	while pidof pcmon >/dev/null && [ $i -lt 30 ]; do
+	while [ $i -lt 30 ]; do
+		pid=$(daemon_pid) || break
+		kill "$pid" 2>/dev/null
 		sleep 0.1
 		i=$((i + 1))
 	done
-	if pidof pcmon >/dev/null; then
-		echo "pcmon 3 秒内没退出，强制结束"
-		killall -9 pcmon
+	if pid=$(daemon_pid); then
+		echo "pcmon 3 秒内没退出，强制结束（PID $pid）"
+		kill -9 "$pid" 2>/dev/null
 	fi
+	rm -f "$DAEMON_PIDFILE"
 	echo "pcmon 已停止"
 }
 
 status() {
 	if is_running; then
-		echo "守护进程运行中（PID $(cat "$PIDFILE")），pcmon PID: $(pidof pcmon || echo 无)"
+		echo "守护进程运行中（PID $(cat "$PIDFILE")），pcmon PID: $(daemon_pid || echo 无)"
 	else
 		echo "pcmon 未运行"
 		return 1

@@ -12,6 +12,9 @@ concurrency:
 
 jobs:
   build-board:
+    # 板端只做编译检查：确认 ARM C 代码没被改坏、设备树 overlay 还能编译。
+    # 产物不上传、也不进 Release：静态链接 Ubuntu glibc 的二进制要随包附完整
+    # LGPL 2.1 对应源码材料，这里选择不分发，板端二进制由用户自己 make 交叉编译。
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -55,19 +58,13 @@ jobs:
             exit 1
           fi
           dtc -q -I dts -O dtb -o "$RUNNER_TEMP/st7789-fbtft.dtbo" board/dts/st7789-fbtft.dts
-      - name: Package the board binary
+      - name: Make sure the board binary is not packaged
         shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-        run: python3 scripts/pack_release.py --tag "$TAG" --board-bin board/pcmon --board-only
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: release-board
-          path: |
-            dist-release/*.tar.gz
-            dist-release/SHA256SUMS.txt
-          if-no-files-found: error
-          overwrite: true
+        run: |
+          if python3 scripts/pack_release.py --help | grep -q -- '--board-bin'; then
+            echo "::error::pack_release.py must not offer a board binary option"
+            exit 1
+          fi
 
   build-pc:
     runs-on: windows-latest
@@ -119,10 +116,6 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: release-board
-          path: dist-release/board
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
           name: release-pc
           path: dist-release/pc
       - name: Verify assets and create or update the draft
@@ -133,18 +126,18 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          board="luckfox-pcmon-$TAG-luckfox-armhf-board.tar.gz"
           pc="luckfox-pcmon-$TAG-windows-pc.zip"
-          for target in board pc; do
-            if [[ "$target" == board ]]; then asset="$board"; else asset="$pc"; fi
-            if ! (cd "$target" && sha256sum -- "$asset" | cmp - SHA256SUMS.txt); then
-              echo "::error::Checksum mismatch for $asset"
-              exit 1
-            fi
-            cp -- "$target/$asset" .
-          done
-          sha256sum -- "$board" "$pc" | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          if ! (cd pc && sha256sum -- "$pc" | cmp - SHA256SUMS.txt); then
+            echo "::error::Checksum mismatch for $pc"
+            exit 1
+          fi
+          cp -- "pc/$pc" .
+          sha256sum -- "$pc" | LC_ALL=C sort -k2 > SHA256SUMS.txt
           sha256sum --strict --check SHA256SUMS.txt
+          if ls -- *.tar.gz >/dev/null 2>&1; then
+            echo "::error::Board archives must not be part of the release"
+            exit 1
+          fi
 
           state=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
             jq -r --arg tag "$TAG" '
@@ -160,10 +153,10 @@ jobs:
               exit 1
               ;;
             draft)
-              gh release upload "$TAG" "$board" "$pc" SHA256SUMS.txt --clobber
+              gh release upload "$TAG" "$pc" SHA256SUMS.txt --clobber
               ;;
             missing)
-              gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes "$board" "$pc" SHA256SUMS.txt
+              gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes "$pc" SHA256SUMS.txt
               ;;
             *)
               echo "::error::Could not determine the state of release $TAG"

@@ -11,6 +11,8 @@
   Afterburner 没运行时这几项发"没有数据"，板子显示 --
 - 每次发两帧：type 1 硬件状态 + type 2 功耗/频率/风扇，seq 共用一个计数
 - 同一时间只允许运行一个：板子收到新连接会顶掉旧连接，两个 sender 会互相踢
+- 本机推图 HTTP 接口默认关闭，要用 --enable-http（或 PCMON_ENABLE_HTTP=1）才开；
+  开了之后请求体最大 2 MB、每个连接 5 秒读写超时
 - --host / --bind / --api-token 都可以用环境变量 PCMON_HOST / PCMON_BIND /
   PCMON_API_TOKEN 覆盖，方便计划任务和不同机器共用一套启动参数
 """
@@ -52,20 +54,34 @@ except ImportError:  # 没装 nvidia-ml-py 也能跑，只是没有 GPU 数据
 log = logging.getLogger("sender")
 
 SINGLE_INSTANCE_PORT = 47913  # 只在本机 127.0.0.1 上占用，用来防止重复运行
-DEFAULT_API_PORT = 9001       # 本机推图/切屏 HTTP 接口（仅监听 127.0.0.1）
+DEFAULT_API_PORT = 9001       # 本机推图/切屏 HTTP 接口（仅监听 127.0.0.1），默认不启动
 GPU_RETRY_S = 30
+MAX_BODY_BYTES = 2 * 1024 * 1024  # 请求体上限：再大的 Content-Length 直接拒收，不读进内存
+HTTP_TIMEOUT_S = 5                 # 每个连接的读写超时：对方开了连接不出数据，线程不会一直挂着
+
+
+def _env_flag(name: str) -> bool:
+    """环境变量当开关用：1 / true / yes / on 算开，其余都算关"""
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+class _PushHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True  # 请求线程不挡进程退出，stop() 不会卡在某个慢连接上
 
 
 class LocalPushServer:
     """本机 127.0.0.1 HTTP 接收口，供本机其他程序毫秒级推图或切屏。
 
+    默认不启动（enabled=False）：只有显式 --enable-http / PCMON_ENABLE_HTTP 才监听。
     只监听 127.0.0.1，局域网里别的机器连不上。给了 token 之后，每个请求都要带
     X-API-Token 或 Authorization: Bearer <token>，不带就回 401。
+    请求体超过 MAX_BODY_BYTES 直接 413 并断开，连接读写超时 HTTP_TIMEOUT_S 秒。
     """
 
-    def __init__(self, port: int, token: str = ""):
+    def __init__(self, port: int, token: str = "", enabled: bool = False):
         self.port = port
         self.token = token or ""
+        self.enabled = bool(enabled)
         self.queue: queue.Queue = queue.Queue(maxsize=4)
         self.wake = threading.Event()
         self.connected = False
@@ -87,11 +103,15 @@ class LocalPushServer:
         self.wake.set()
 
     def start(self):
-        if self.port <= 0:
+        if not self.enabled or self.port <= 0:
+            log.info("本机推图接口未开启（需要 --enable-http 或 PCMON_ENABLE_HTTP=1）")
             return
         parent = self
 
         class Handler(BaseHTTPRequestHandler):
+            # StreamRequestHandler.setup() 会拿它给连接设 socket 超时
+            timeout = HTTP_TIMEOUT_S
+
             def log_message(self, fmt, *args):
                 pass
 
@@ -102,6 +122,22 @@ class LocalPushServer:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+
+            def _reply_and_close(self, code: int, obj: dict):
+                """请求体没读完就回绝：直接断开，免得对方还在发的时候我们卡住"""
+                self.close_connection = True
+                try:
+                    self._reply(code, obj)
+                except (socket.timeout, OSError):
+                    pass
+
+            def _read_body(self, length: int):
+                """按 Content-Length 读请求体；超时或连接断了就回 408 并断开，返回 None"""
+                try:
+                    return self.rfile.read(length)
+                except (socket.timeout, OSError):
+                    self._reply_and_close(408, {"ok": False, "error": "request timeout"})
+                    return None
 
             def _authorized(self) -> bool:
                 """没设 token 就放行；设了就要求 X-API-Token 或 Authorization: Bearer"""
@@ -141,27 +177,32 @@ class LocalPushServer:
             def do_POST(self):
                 if not self._authorized():
                     # 请求体没读，直接关连接，免得对方还在发的时候我们卡住
-                    self.close_connection = True
-                    self._reply(401, {"ok": False, "error": "unauthorized"})
+                    self._reply_and_close(401, {"ok": False, "error": "unauthorized"})
                     return
                 u = urlsplit(self.path)
                 qs = parse_qs(u.query)
                 try:
                     length = int(self.headers.get("Content-Length") or "0")
                 except ValueError:
-                    self.close_connection = True
-                    self._reply(400, {"ok": False, "error": "invalid Content-Length"})
+                    self._reply_and_close(400, {"ok": False, "error": "invalid Content-Length"})
                     return
                 if length < 0:
-                    self.close_connection = True
-                    self._reply(400, {"ok": False, "error": "invalid Content-Length"})
+                    self._reply_and_close(400, {"ok": False, "error": "invalid Content-Length"})
+                    return
+                # 不管哪个路径，先卡请求体大小：Content-Length 再大也不读进内存
+                if length > MAX_BODY_BYTES:
+                    self._reply_and_close(413, {
+                        "ok": False,
+                        "error": f"body too large (max {MAX_BODY_BYTES} bytes)",
+                    })
                     return
                 if u.path == "/image":
                     if length != IMG_FRAME_BYTES:
-                        self.close_connection = True
-                        self._reply(400, {"ok": False, "error": f"expected {IMG_FRAME_BYTES} bytes, got {length}"})
+                        self._reply_and_close(400, {"ok": False, "error": f"expected {IMG_FRAME_BYTES} bytes, got {length}"})
                         return
-                    data = self.rfile.read(length)
+                    data = self._read_body(length)
+                    if data is None:
+                        return
                     if len(data) != IMG_FRAME_BYTES:
                         self._reply(400, {"ok": False, "error": "incomplete body"})
                         return
@@ -173,7 +214,8 @@ class LocalPushServer:
                     self._reply(200, {"ok": True, "connected": parent.connected, "hold": hold})
                 elif u.path == "/mode":
                     if length > 0:
-                        self.rfile.read(length)
+                        if self._read_body(length) is None:
+                            return
                     mode = self._int_arg(qs.get("mode"), 0, "mode")
                     if mode is None:
                         return
@@ -183,11 +225,12 @@ class LocalPushServer:
                     self._reply(404, {"ok": False, "error": "not found"})
 
         try:
-            self._httpd = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+            self._httpd = _PushHTTPServer(("127.0.0.1", self.port), Handler)
             self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True, name="local-push-api")
             self._thread.start()
-            log.info("本地推图接口已监听 http://127.0.0.1:%d（%s）", self.port,
-                     "需要令牌" if self.token else "未设令牌，本机任意程序可访问")
+            log.info("本地推图接口已监听 http://127.0.0.1:%d（%s；请求体上限 %d 字节，超时 %d 秒）",
+                     self.port, "需要令牌" if self.token else "未设令牌，本机任意程序可访问",
+                     MAX_BODY_BYTES, HTTP_TIMEOUT_S)
         except OSError as e:
             log.warning("本地推图接口启动失败（127.0.0.1:%d，%s），仅保留硬件监控", self.port, e)
             self._httpd = None
@@ -437,7 +480,11 @@ def main():
                          "局域网里有透明代理会假装接受 172.32.x.x 的连接，"
                          "这时指定本机 USB 网卡地址，网卡不在时连接直接失败")
     ap.add_argument("--interval", type=float, default=1.0)
-    ap.add_argument("--api-port", type=int, default=DEFAULT_API_PORT, help="本机推图 HTTP 端口，0 表示关闭")
+    ap.add_argument("--enable-http", action="store_true", default=_env_flag("PCMON_ENABLE_HTTP"),
+                    help="开启本机推图 HTTP 接口（环境变量 PCMON_ENABLE_HTTP=1 也行）。"
+                         "默认关闭：只跑硬件监控，不监听任何本机端口")
+    ap.add_argument("--api-port", type=int, default=DEFAULT_API_PORT,
+                    help="本机推图 HTTP 端口（仅在 --enable-http 时生效），0 表示不开")
     ap.add_argument("--api-token", default=os.environ.get("PCMON_API_TOKEN", ""),
                     help="本机推图接口的访问令牌（环境变量 PCMON_API_TOKEN）。"
                          "设置后每个请求都要带 X-API-Token 或 Authorization: Bearer <token>")
@@ -454,7 +501,7 @@ def main():
         sys.exit(1)
 
     log.info("sender 启动，目标 %s:%d，源地址 %s", args.host, args.port, args.bind or "不绑定")
-    push_srv = LocalPushServer(args.api_port, args.api_token)
+    push_srv = LocalPushServer(args.api_port, args.api_token, enabled=args.enable_http)
     push_srv.start()
     collector = None
     seq = 0

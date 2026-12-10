@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import socket
+import time
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -250,15 +251,15 @@ class ConnectTest(unittest.TestCase):
 
 
 class ArgDefaultsTest(unittest.TestCase):
-    """--host / --bind / --api-token 的默认值和 PCMON_* 环境变量"""
+    """--host / --bind / --api-token / --enable-http 的默认值和 PCMON_* 环境变量"""
 
-    def run_main(self, env):
+    def run_main(self, env, argv=("sender.py",)):
         lock, collector = Mock(), Mock()
         collector.sample.side_effect = KeyboardInterrupt()
         push = Mock()
         push.queue.get_nowait.side_effect = sender.queue.Empty  # 推图队列是空的
         with (without_pcmon_env(), patch.dict(os.environ, env),
-              patch.object(sender.sys, "argv", ["sender.py"]),
+              patch.object(sender.sys, "argv", list(argv)),
               patch.object(sender, "single_instance_lock", return_value=lock),
               patch.object(sender, "setup_logging"),
               patch.object(sender, "Collector", return_value=collector),
@@ -270,20 +271,55 @@ class ArgDefaultsTest(unittest.TestCase):
     def test_defaults(self):
         connect_mock, push_cls = self.run_main({})
         self.assertEqual(connect_mock.call_args[0][:3], ("172.32.0.93", 9000, ""))
-        push_cls.assert_called_once_with(sender.DEFAULT_API_PORT, "")
+        # 本机 HTTP 接口默认关闭
+        push_cls.assert_called_once_with(sender.DEFAULT_API_PORT, "", enabled=False)
 
     def test_env_override(self):
         connect_mock, push_cls = self.run_main({
             "PCMON_HOST": "10.0.0.5", "PCMON_BIND": "172.32.0.100", "PCMON_API_TOKEN": "s3cret"})
         self.assertEqual(connect_mock.call_args[0][:3], ("10.0.0.5", 9000, "172.32.0.100"))
-        push_cls.assert_called_once_with(sender.DEFAULT_API_PORT, "s3cret")
+        push_cls.assert_called_once_with(sender.DEFAULT_API_PORT, "s3cret", enabled=False)
+
+    def test_http_off_unless_asked_for(self):
+        for env, argv in (({}, ("sender.py",)),
+                          ({"PCMON_ENABLE_HTTP": "0"}, ("sender.py",)),
+                          ({"PCMON_ENABLE_HTTP": "no"}, ("sender.py",)),
+                          ({}, ("sender.py", "--api-port", "9002"))):
+            with self.subTest(env=env, argv=argv):
+                _, push_cls = self.run_main(env, argv)
+                self.assertIs(push_cls.call_args.kwargs["enabled"], False)
+
+    def test_http_enabled_by_flag_or_env(self):
+        _, push_cls = self.run_main({}, ("sender.py", "--enable-http"))
+        self.assertIs(push_cls.call_args.kwargs["enabled"], True)
+        _, push_cls = self.run_main({"PCMON_ENABLE_HTTP": "1"})
+        self.assertIs(push_cls.call_args.kwargs["enabled"], True)
+
+
+class LocalPushServerDefaultOffTest(unittest.TestCase):
+    """本机推图接口默认不监听：只有显式开启才占端口"""
+
+    def test_not_listening_by_default(self):
+        port = free_port()
+        srv = sender.LocalPushServer(port)
+        srv.start()
+        self.addCleanup(srv.stop)
+        self.assertIsNone(srv._httpd, "默认不应该起 HTTP 服务")
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=2).close()
+
+    def test_enabled_but_port_zero_stays_off(self):
+        srv = sender.LocalPushServer(0, enabled=True)
+        srv.start()
+        self.addCleanup(srv.stop)
+        self.assertIsNone(srv._httpd)
 
 
 class LocalPushApiTest(unittest.TestCase):
-    """本机推图接口：鉴权、参数不是整数时回 400"""
+    """本机推图接口（显式开启后）：鉴权、参数不是整数时回 400、请求体上限、超时"""
 
     def start(self, token=""):
-        srv = sender.LocalPushServer(free_port(), token)
+        srv = sender.LocalPushServer(free_port(), token, enabled=True)
         srv.start()
         self.addCleanup(srv.stop)
         self.assertIsNotNone(srv._httpd, "本地接口没起来")
@@ -325,6 +361,36 @@ class LocalPushApiTest(unittest.TestCase):
         self.assertEqual(request(port, "POST", "/image", content_length="10")[0], 400)
         self.assertEqual(request(port, "GET", "/nope")[0], 404)
         self.assertTrue(srv.queue.empty(), "参数不对的请求不应该进队列")
+
+    def test_oversized_content_length_rejected(self):
+        # Content-Length 再大也不读进内存：直接 413 并断开
+        srv, port = self.start()
+        huge = str(sender.MAX_BODY_BYTES + 1)
+        for path in ("/mode?mode=1", "/image?hold=5"):
+            with self.subTest(path=path):
+                status, body = request(port, "POST", path, content_length=huge)
+                self.assertEqual(status, 413)
+                self.assertIs(body["ok"], False)
+        self.assertTrue(srv.queue.empty(), "超长请求不应该进队列")
+
+    def test_handler_socket_timeout_is_set(self):
+        srv, _ = self.start()
+        self.assertEqual(srv._httpd.RequestHandlerClass.timeout, sender.HTTP_TIMEOUT_S)
+        self.assertEqual(sender.HTTP_TIMEOUT_S, 5)
+
+    def test_slow_client_is_dropped_by_timeout(self):
+        # 只发请求头、不发请求体：服务端不能一直挂着等，超时后回 408 并断开
+        with patch.object(sender, "HTTP_TIMEOUT_S", 0.5):
+            srv, port = self.start()
+        s = socket.create_connection(("127.0.0.1", port), timeout=10)
+        self.addCleanup(s.close)
+        s.sendall(b"POST /image HTTP/1.0\r\nContent-Length: %d\r\n\r\n" % sender.IMG_FRAME_BYTES)
+        started = time.monotonic()
+        data = s.recv(4096)
+        elapsed = time.monotonic() - started
+        self.assertIn(b"408", data.split(b"\r\n", 1)[0])
+        self.assertLess(elapsed, 5, "应该在超时后很快断开，而不是一直等")
+        self.assertTrue(srv.queue.empty())
 
 
 if __name__ == "__main__":

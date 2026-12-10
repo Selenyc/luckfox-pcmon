@@ -10,22 +10,34 @@
 # 不想用 fb：删掉 $DTBO 重启，或者手动 "S99overlay stop; S99pcmon restart"，
 # pcmon 看到没有 /dev/fb0 会自动用 spi 后端。
 #
-# 用法：/etc/init.d/S99overlay {start|stop|status}
+# 日志写到 /var/log/pcmon（root 专用，权限 700），不用 /tmp 这种谁都能写的目录。
+#
+# 用法：/etc/init.d/S99overlay {start|stop|restart|status}
 
 DTBO=/etc/pcmon/st7789-fbtft.dtbo
 OVL=/sys/kernel/config/device-tree/overlays/pcmon-st7789
-LOG=/tmp/pcmon.log
+LOGDIR=/var/log/pcmon
+LOG=$LOGDIR/overlay.log
 # overlay 里写死的 GPIO1 phandle，必须和当前设备树一致
 GPIO1_NODE=/proc/device-tree/pinctrl/gpio@ff530000
 GPIO1_PHANDLE=00000036
 
 log() {
+	mkdir -p -m 700 "$LOGDIR" 2>/dev/null
 	echo "[$(cut -d' ' -f1 /proc/uptime)s] overlay: $*" | tee -a "$LOG"
 }
 
 start() {
 	[ -f "$DTBO" ] || { log "没有 $DTBO，跳过（pcmon 用 spi 后端）"; return 0; }
 	if [ ! -d "$OVL" ]; then
+		# 加载前 /dev/fb0 就已经在了，说明它是别的显示设备（比如固件自带的 fb）。
+		# 这时候再加载 overlay，后面"等 /dev/fb0 出现"会立刻成功，把别人的 fb
+		# 当成刚加载的 ST7789 屏，pcmon 会往错的设备上画。宁可不动。
+		if [ -e /dev/fb0 ]; then
+			log "/dev/fb0 已经存在（不是本 overlay 生成的屏幕），不加载；请先确认它属于哪个设备"
+			return 1
+		fi
+
 		ph=$(od -An -tx1 "$GPIO1_NODE/phandle" 2>/dev/null | tr -d ' \n')
 		if [ "$ph" != "$GPIO1_PHANDLE" ]; then
 			log "GPIO1 的 phandle 是 '$ph'，不是 $GPIO1_PHANDLE（固件变了？），不加载"
@@ -35,20 +47,21 @@ start() {
 		mkdir "$OVL" || return 1
 		if ! { cat "$DTBO" >"$OVL/dtbo" && echo 1 >"$OVL/status" &&
 			[ "$(cat "$OVL/status")" = "1" ]; }; then
-			log "加载失败，撤回"
+			log "加载失败，尝试撤回"
 			stop || log "撤回失败，请检查 $OVL"
 			return 1
 		fi
 	fi
 
-	# 驱动 probe 是异步的，最多等 3 秒
+	# 驱动 probe 是异步的，最多等 3 秒。
+	# 能走到这里说明加载前没有 /dev/fb0，所以现在出现的 /dev/fb0 才是这块屏。
 	i=0
 	while [ ! -e /dev/fb0 ] && [ $i -lt 30 ]; do
 		sleep 0.1
 		i=$((i + 1))
 	done
 	if [ ! -e /dev/fb0 ]; then
-		log "overlay 未生成 /dev/fb0，撤回；请检查 dmesg | grep fb_st7789"
+		log "overlay 未生成 /dev/fb0，尝试撤回；请检查 dmesg | grep fb_st7789"
 		stop || log "撤回失败，请检查 $OVL"
 		return 1
 	fi
@@ -64,6 +77,15 @@ stop() {
 	if [ -d "$OVL" ]; then
 		rmdir "$OVL" && log "已撤回，spidev 恢复"
 	fi
+	# start 里解绑了文字控制台，这里尝试绑回去：fb 设备还在的话，串口/屏幕上的内核输出
+	# 就能恢复。设备已经没了就写不进去，忽略。
+	for v in /sys/class/vtconsole/vtcon*; do
+		if grep -q "frame buffer" "$v/name" 2>/dev/null; then
+			if { echo 1 >"$v/bind"; } 2>/dev/null; then
+				log "已重新绑定文字控制台 ${v##*/}"
+			fi
+		fi
+	done
 }
 
 case "$1" in
@@ -73,6 +95,7 @@ restart) stop; start ;;
 status)
 	if [ -d "$OVL" ]; then echo "已加载（status=$(cat "$OVL/status")）"; else echo "未加载"; fi
 	ls /dev/fb0 /dev/spidev0.0 2>/dev/null
+	echo "日志：$LOG"
 	;;
 *)
 	echo "用法: $0 {start|stop|restart|status}"

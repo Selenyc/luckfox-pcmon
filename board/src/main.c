@@ -31,7 +31,7 @@
 #include "protocol.h"
 #include "ui.h"
 
-#define PCMON_VERSION "1.0.0"
+#define PCMON_VERSION "1.0.1"
 #define DEFAULT_LISTEN_IP "172.32.0.93"
 /* 温度告警阈值（℃）和回差，CPU、GPU 共用 */
 #define TEMP_WARN 75

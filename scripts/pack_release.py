@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-"""Build the release archives from the checked-out sources and a prebuilt board binary."""
+"""Build the release archive from the checked-out sources.
+
+The release ships only the Windows PC side (``luckfox-pcmon-<tag>-windows-pc.zip``)
+and ``SHA256SUMS.txt``. The board binary is deliberately NOT packaged: it is
+statically linked against Ubuntu's glibc, and redistributing such a binary would
+require shipping the complete corresponding LGPL 2.1 source material for glibc.
+Board users cross-compile it themselves with ``make -C board`` (see README).
+"""
 
 import argparse
 import hashlib
-import io
 from pathlib import Path
 import re
-import tarfile
 from tempfile import TemporaryDirectory
 import zipfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
 VERSION_PATTERN = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-DOCUMENTS = ("LICENSE", "README.md", "README.zh-CN.md", "CHANGELOG.md")
-BOARD_SCRIPTS = ("scripts/S99pcmon", "scripts/S99overlay")
+DOCUMENTS = ("LICENSE", "README.md", "README.zh-CN.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md")
 PC_RUNTIME = (
     "pc/afterburner.py",
     "pc/install_autostart.ps1",
@@ -38,29 +42,6 @@ def check_version(tag):
         raise ValueError(f"board/src/main.c must define PCMON_VERSION as {version}")
 
 
-def pack_board(path, board_bin):
-    binary = board_bin.read_bytes()
-    if not binary:
-        raise ValueError(f"board binary is empty: {board_bin}")
-
-    with tarfile.open(path, "w:gz") as archive:
-        member = tarfile.TarInfo("pcmon")
-        member.mode = 0o755
-        member.size = len(binary)
-        archive.addfile(member, io.BytesIO(binary))
-
-        files = (*BOARD_SCRIPTS, "board/dts/st7789-fbtft.dts", "THIRD_PARTY_NOTICES.md", *DOCUMENTS)
-        for name in files:
-            data = (ROOT / name).read_bytes()
-            executable = name in BOARD_SCRIPTS
-            if executable and (b"\r" in data or not data.startswith(b"#!/bin/sh\n") or not data.endswith(b"\n")):
-                raise ValueError(f"{name} must be a shell script with LF line endings")
-            member = tarfile.TarInfo(name)
-            member.mode = 0o755 if executable else 0o644
-            member.size = len(data)
-            archive.addfile(member, io.BytesIO(data))
-
-
 def pack_pc(path):
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name in (*PC_RUNTIME, *DOCUMENTS):
@@ -71,11 +52,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", required=True, help="release tag in the form vX.Y.Z")
     parser.add_argument("--out-dir", type=Path, default=Path("dist-release"))
-    parser.add_argument("--board-bin", type=Path, help="include a prebuilt board binary")
-    parser.add_argument("--board-only", action="store_true", help="skip the Windows ZIP")
     args = parser.parse_args()
-    if args.board_only and args.board_bin is None:
-        parser.error("--board-only requires --board-bin")
 
     try:
         check_version(args.tag)
@@ -84,14 +61,9 @@ def main():
         with TemporaryDirectory(dir=args.out_dir) as directory:
             staging = Path(directory)
             archives = []
-            if args.board_bin is not None:
-                board = staging / f"{prefix}-luckfox-armhf-board.tar.gz"
-                pack_board(board, args.board_bin)
-                archives.append(board)
-            if not args.board_only:
-                pc = staging / f"{prefix}-windows-pc.zip"
-                pack_pc(pc)
-                archives.append(pc)
+            pc = staging / f"{prefix}-windows-pc.zip"
+            pack_pc(pc)
+            archives.append(pc)
 
             checksums = staging / "SHA256SUMS.txt"
             lines = []

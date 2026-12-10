@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: MIT
+ * SPDX-FileCopyrightText: 2026 pcmon contributors
+ *
  * st7789-fbtft.dts - 设备树 overlay：把 ST7789 屏交给内核 fbtft 驱动，生成 /dev/fb0
  *
  * 开机由 /etc/init.d/S99overlay 通过 configfs 动态加载，不改 flash 里的设备树；

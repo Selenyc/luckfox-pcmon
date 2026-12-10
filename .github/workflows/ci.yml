@@ -41,16 +41,7 @@ jobs:
             exit 1
           fi
           dtc -q -I dts -O dtb -o "$RUNNER_TEMP/st7789-fbtft.dtbo" board/dts/st7789-fbtft.dts
-      - name: Package the board binary
-        shell: bash
-        run: python3 scripts/pack_release.py --tag "v$(cat VERSION)" --board-bin board/pcmon --board-only
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ci-board
-          path: |
-            dist-release/*.tar.gz
-            dist-release/SHA256SUMS.txt
-          if-no-files-found: error
+      # 板端只做编译检查，不打包：静态链接 glibc 的 ARM 二进制不随 Release 分发
 
   pc:
     runs-on: windows-latest
