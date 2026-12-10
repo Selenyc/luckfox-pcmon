@@ -45,13 +45,13 @@ test: tests/test_protocol tests/test_history tests/test_alarm tests/test_monitor
 # 装到板子上：程序放 /usr/bin，启动脚本放 /etc/init.d，overlay 源文件传过去用板子上的 dtc 编译
 # （先 stop 再传，正在运行的程序文件不能覆盖）
 deploy: pcmon
-	ssh $(BOARD) '/etc/init.d/S99pcmon stop 2>/dev/null; mkdir -p /etc/pcmon; true'
+	ssh $(BOARD) '/etc/init.d/S99pcmon stop 2>/dev/null; mkdir -p /etc/pcmon'
 	scp pcmon $(BOARD):/usr/bin/pcmon
 	scp ../scripts/S99pcmon ../scripts/S99overlay $(BOARD):/etc/init.d/
 	scp dts/st7789-fbtft.dts $(BOARD):/etc/pcmon/
 	ssh $(BOARD) 'cd /etc/pcmon && dtc -q -I dts -O dtb -o st7789-fbtft.dtbo st7789-fbtft.dts && \
 		chmod +x /usr/bin/pcmon /etc/init.d/S99pcmon /etc/init.d/S99overlay && \
-		/etc/init.d/S99overlay start; /etc/init.d/S99pcmon start'
+		/etc/init.d/S99overlay start && /etc/init.d/S99pcmon start'
 
 clean:
 	rm -f pcmon tests/test_protocol tests/test_history tests/test_alarm tests/test_monitor tests/test_display

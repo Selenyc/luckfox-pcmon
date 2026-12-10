@@ -17,7 +17,11 @@
 # 用法：/etc/init.d/S99pcmon {start|stop|restart|status}
 
 DAEMON=/usr/bin/pcmon
-ARGS=""
+LISTEN_IP=${PCMON_LISTEN_IP:-}
+if [ -z "$LISTEN_IP" ] && [ -r /etc/pcmon/listen-ip ]; then
+	IFS= read -r LISTEN_IP </etc/pcmon/listen-ip
+fi
+LISTEN_IP=${LISTEN_IP:-172.32.0.93}
 LOG=/tmp/pcmon.log
 PIDFILE=/var/run/pcmon_supervisor.pid
 LOG_MAX=262144
@@ -29,8 +33,8 @@ uptime_s() {
 supervise() {
 	while true; do
 		if [ -e /dev/fb0 ]; then backend=fb; else backend=spi; fi
-		echo "[$(uptime_s)s] supervisor: 启动 pcmon（-b $backend）" >>"$LOG"
-		$DAEMON -b $backend $ARGS >>"$LOG" 2>&1
+		echo "[$(uptime_s)s] supervisor: 启动 pcmon（-b $backend -a $LISTEN_IP）" >>"$LOG"
+		"$DAEMON" -b "$backend" -a "$LISTEN_IP" >>"$LOG" 2>&1
 		code=$?
 		echo "[$(uptime_s)s] supervisor: pcmon 退出，退出码 $code，2 秒后重启" >>"$LOG"
 		sleep 2

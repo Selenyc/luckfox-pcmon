@@ -1,0 +1,172 @@
+name: Draft Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-board:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check release tag format
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected a release tag in the form vX.Y.Z without leading zeros"
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check that the tag commit belongs to main
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - name: Install the ARM toolchain and device tree compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabihf device-tree-compiler
+      - name: Run board tests with ASan and UBSan
+        env:
+          UBSAN_OPTIONS: halt_on_error=1
+        run: make -C board test
+      - name: Cross-compile and verify the board binary and overlay
+        shell: bash
+        run: |
+          make -C board
+          file board/pcmon
+          elf=$(readelf -h -A -l board/pcmon)
+          printf '%s\n' "$elf"
+          grep -Eq 'Class:[[:space:]]+ELF32' <<< "$elf"
+          grep -Eq 'Machine:[[:space:]]+ARM$' <<< "$elf"
+          grep -Eq 'Flags:.*hard-float ABI' <<< "$elf"
+          if grep -Eq '^[[:space:]]+(INTERP|DYNAMIC)[[:space:]]' <<< "$elf"; then
+            echo "::error::Expected a statically linked ARM executable"
+            exit 1
+          fi
+          dtc -q -I dts -O dtb -o "$RUNNER_TEMP/st7789-fbtft.dtbo" board/dts/st7789-fbtft.dts
+      - name: Package the board binary
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python3 scripts/pack_release.py --tag "$TAG" --board-bin board/pcmon --board-only
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-board
+          path: |
+            dist-release/*.tar.gz
+            dist-release/SHA256SUMS.txt
+          if-no-files-found: error
+          overwrite: true
+
+  build-pc:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check release tag format
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected a release tag in the form vX.Y.Z without leading zeros"
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check that the tag commit belongs to main
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4.9.1
+        with:
+          python-version: '3.11'
+      - name: Install Python dependencies
+        run: python -m pip install -r pc/requirements.txt
+      - name: Run PC unit tests
+        run: python -m unittest discover -s pc -v
+      - name: Package the Windows Python runtime files
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python scripts/pack_release.py --tag $env:TAG
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-pc
+          path: |
+            dist-release/*.zip
+            dist-release/SHA256SUMS.txt
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: [build-board, build-pc]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-board
+          path: dist-release/board
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-pc
+          path: dist-release/pc
+      - name: Verify assets and create or update the draft
+        shell: bash
+        working-directory: dist-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          board="luckfox-pcmon-$TAG-luckfox-armhf-board.tar.gz"
+          pc="luckfox-pcmon-$TAG-windows-pc.zip"
+          for target in board pc; do
+            if [[ "$target" == board ]]; then asset="$board"; else asset="$pc"; fi
+            if ! (cd "$target" && sha256sum -- "$asset" | cmp - SHA256SUMS.txt); then
+              echo "::error::Checksum mismatch for $asset"
+              exit 1
+            fi
+            cp -- "$target/$asset" .
+          done
+          sha256sum -- "$board" "$pc" | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          sha256sum --strict --check SHA256SUMS.txt
+
+          state=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq -r --arg tag "$TAG" '
+              [.[][] | select(.tag_name == $tag)] |
+              if any(.[]; .draft == false) then "published"
+              elif length == 1 then "draft"
+              elif length == 0 then "missing"
+              else error("Multiple drafts match the release tag") end
+            ')
+          case "$state" in
+            published)
+              echo "::error::Release $TAG is already published"
+              exit 1
+              ;;
+            draft)
+              gh release upload "$TAG" "$board" "$pc" SHA256SUMS.txt --clobber
+              ;;
+            missing)
+              gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes "$board" "$pc" SHA256SUMS.txt
+              ;;
+            *)
+              echo "::error::Could not determine the state of release $TAG"
+              exit 1
+              ;;
+          esac

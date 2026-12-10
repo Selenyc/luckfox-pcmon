@@ -1,5 +1,8 @@
 # pcmon
 
+[![CI](https://github.com/Selenyc/luckfox-pcmon/actions/workflows/ci.yml/badge.svg)](https://github.com/Selenyc/luckfox-pcmon/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Selenyc/luckfox-pcmon)](https://github.com/Selenyc/luckfox-pcmon/releases/latest)
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 pcmon 把电脑的硬件状态显示在一块小屏上。电脑上的 Python 脚本每秒采集一次 CPU、内存、GPU、
@@ -39,6 +42,62 @@ pcmon 把电脑的硬件状态显示在一块小屏上。电脑上的 Python 脚
 | RES | GPIO1_C5 (gpio53) |
 | BLK | GPIO1_D0 (gpio56) |
 
+## 从 Releases 下载安装
+
+到 [GitHub Releases](https://github.com/Selenyc/luckfox-pcmon/releases) 下载对应版本的文件。
+`SHA256SUMS.txt` 列出了两个归档的 SHA-256。Linux 可用 `sha256sum -c SHA256SUMS.txt` 校验，
+Windows 可用 `Get-FileHash -Algorithm SHA256` 计算后与对应条目核对。
+
+### Luckfox 板端部署包（`.tar.gz`）
+
+`luckfox-pcmon-v1.0.0-luckfox-armhf-board.tar.gz` 内含面向 Luckfox Pico Mini B（RV1103）的
+ARM hard-float 静态程序。发布时在 Ubuntu 上用 `gcc-arm-linux-gnueabihf` 工具链编译，
+链接参数为 `-static`。先通过 USB RNDIS 连上板子，确认能访问默认板端地址 `172.32.0.93`。
+电脑端需要手动设置 RNDIS 地址时，可以用 `172.32.0.100`（示例），掩码 `255.255.255.0`。
+请选和板子同一网段且未被占用的地址。
+
+先在板子固件中打开 SPI0。把归档传到板子，用 root 登录 SSH，在归档所在目录执行以下命令。
+SPI 后端需要 `/dev/spidev0.0` 和 sysfs GPIO 支持。
+
+```sh
+tar -xzf luckfox-pcmon-v1.0.0-luckfox-armhf-board.tar.gz
+if [ -x /etc/init.d/S99pcmon ]; then /etc/init.d/S99pcmon stop; fi
+mkdir -p /etc/pcmon
+cp pcmon /usr/bin/pcmon
+cp scripts/S99pcmon scripts/S99overlay /etc/init.d/
+cp board/dts/st7789-fbtft.dts /etc/pcmon/
+chmod 755 /usr/bin/pcmon /etc/init.d/S99pcmon /etc/init.d/S99overlay
+```
+
+用 framebuffer 后端时，固件需要支持 fbtft/ST7789 和 Luckfox 的 configfs overlay 接口，
+GPIO1 的 phandle 也要和包里的 DTS 一致。板上装好 `dtc` 后，先编译并加载 overlay，再启动服务。
+
+```sh
+dtc -q -I dts -O dtb -o /etc/pcmon/st7789-fbtft.dtbo /etc/pcmon/st7789-fbtft.dts &&
+  /etc/init.d/S99overlay start && /etc/init.d/S99pcmon start
+```
+
+直接用 SPI 时，无需生成 DTBO。已经启用 framebuffer 的话，先停服务、卸载 overlay，再把 DTBO
+改名，避免下次开机重新加载。
+
+```sh
+/etc/init.d/S99pcmon stop && /etc/init.d/S99overlay stop &&
+  mv /etc/pcmon/st7789-fbtft.dtbo /etc/pcmon/st7789-fbtft.dtbo.disabled
+```
+
+确认 `/dev/spidev0.0` 可用后，执行 `/etc/init.d/S99pcmon start` 即可用 SPI 启动。
+如果改过板子的 RNDIS IPv4 地址，启动服务前把新地址单独写进 `/etc/pcmon/listen-ip`。
+手动启动时也可以用 `pcmon -a <板端IP>` 指定监听地址。
+
+### Windows PC 端 Python 运行包（`.zip`）
+
+解压 `luckfox-pcmon-v1.0.0-windows-pc.zip`，安装 Python 3.11 或更新版本，再按
+[电脑端运行](#电脑端运行)安装依赖、启动发送程序。板子改过地址时，用 `--host` 或 `PCMON_HOST`
+指向新地址。读不到 MSI Afterburner 数据时，CPU 温度、功耗和频率显示 `--`。NVML 不可用时，
+GPU 和显存读数显示 `--`。CPU 占用、内存和网速仍由 psutil 提供。
+
+版本改动见 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 工作方式
 
 ```
@@ -56,7 +115,7 @@ pc/sender.py ──TCP 9000──▶ board/pcmon ──SPI 或 /dev/fb0──▶
 
 一共 5 种帧类型：硬件状态（payload 26 字节）、传感器（功耗、频率、风扇）、图像分片、
 图像提交、显示模式切换。CRC 对得上但类型不认识的帧直接跳过，不算错，这样电脑端以后加
-新类型也不会把旧板子程序搞坏。字段表见 [docs/design.md](docs/design.md)。
+新类型也不会把旧板子程序搞坏。字段表见 [docs/design.md](https://github.com/Selenyc/luckfox-pcmon/blob/main/docs/design.md)。
 
 显示有两种后端，用 `-b` 选：
 
@@ -65,8 +124,8 @@ pc/sender.py ──TCP 9000──▶ board/pcmon ──SPI 或 /dev/fb0──▶
 
 ## 板子端构建和部署
 
-板子上的程序是交叉编译、静态链接的（板子是 uClibc），工具链 `arm-linux-gnueabihf-gcc`
-来自 Luckfox SDK。`make test` 只用本机 gcc，所以单元测试在任何有 gcc 的 Linux 环境里都能跑。
+板端程序需要交叉编译、静态链接。Linux 或 WSL 可以用和发布构建相同的 `arm-linux-gnueabihf-gcc`，
+也可以把 `CROSS` 设为兼容 SDK 工具链的前缀。`make test` 用本机 GCC 跑 ASan 和 UBSan 单测。
 
 ```bash
 cd board
@@ -75,7 +134,8 @@ make             # 交叉编译 board/pcmon
 make deploy      # 传程序、启动脚本、overlay 源文件到板子，然后重启服务
 ```
 
-`make deploy` 默认连 `root@172.32.0.93`，改了板子地址就覆盖：
+`make deploy` 默认连 `root@172.32.0.93`。改过板子地址时，先设置板上的 `/etc/pcmon/listen-ip`，
+再指定 SSH 地址。
 
 ```bash
 make deploy BOARD=root@<ip>
@@ -93,8 +153,7 @@ pcmon -b spi -s 10000000       # 只有 spi 后端能指定频率
 pcmon -b fb -B 100             # 性能测试：假数据连续画 100 帧，打印耗时后退出
 ```
 
-pcmon 崩了或被杀了，守护循环 2 秒内重新拉起。想永久不用 fb 后端，删掉
-`/etc/pcmon/st7789-fbtft.dtbo` 再重启。
+pcmon 退出后，守护循环等 2 秒再启动。切回 SPI 的步骤见[从 Releases 下载安装](#从-releases-下载安装)。
 
 ## 电脑端运行
 
@@ -121,8 +180,8 @@ powershell -File install_autostart.ps1 -Uninstall
 | `--log` | | 控制台 | 日志文件路径 |
 | `-v` | | 关 | 每帧打一条日志 |
 
-关于 `--bind`：默认不绑定源地址，因为 `172.32.0.100` 只存在于插了 USB 网卡的那台机器上，
-绑一个不存在的地址会直接报 WinError 10049。但如果你所在的网络有透明代理，它会照单全收
+默认不绑定源地址。`172.32.0.100` 是电脑端 RNDIS 示例地址，绑定本机网卡没有的地址会报
+WinError 10049。如果你所在的网络有透明代理，它可能会
 地接受发往 `172.32.x.x` 的连接然后把数据丢掉，程序以为连上了，板子却什么都不显示。
 这种情况下用 `--bind` 指定本机 USB 网卡地址：网卡不在时连接会立刻失败，而不是假装连上。
 
@@ -182,7 +241,8 @@ Linux 和 macOS 跑的是同一个 `sender.py`，区别有这些：
 
 `board/src/font.h` 是生成的，不是手写的。`pc/gen_font.py` 用一个开源等宽字体把
 ASCII 32~126 渲染成两套点阵：8×16 和 16×32。仓库里这份是用 **Cascadia Mono** 生成的，
-它的许可证是 SIL Open Font License 1.1。字体文件本身没有放进这个仓库。
+它的许可证是 SIL Open Font License 1.1。板端部署包附带 `THIRD_PARTY_NOTICES.md`，其中有版权
+声明和完整许可文本。[第三方许可声明](https://github.com/Selenyc/luckfox-pcmon/blob/main/THIRD_PARTY_NOTICES.md)
 
 换一个字体重新生成：
 

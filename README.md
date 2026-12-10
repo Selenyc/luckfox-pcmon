@@ -1,5 +1,8 @@
 # pcmon
 
+[![CI](https://github.com/Selenyc/luckfox-pcmon/actions/workflows/ci.yml/badge.svg)](https://github.com/Selenyc/luckfox-pcmon/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Selenyc/luckfox-pcmon)](https://github.com/Selenyc/luckfox-pcmon/releases/latest)
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 pcmon puts your PC's hardware status on a small screen. A Python script on the PC samples
@@ -43,6 +46,67 @@ The pin names below are the silkscreen labels on the Luckfox Pico Mini B.
 | RES | GPIO1_C5 (gpio53) |
 | BLK | GPIO1_D0 (gpio56) |
 
+## Install from Releases
+
+Download the files for your version from [GitHub Releases](https://github.com/Selenyc/luckfox-pcmon/releases).
+`SHA256SUMS.txt` lists the SHA-256 of both archives. Use `sha256sum -c SHA256SUMS.txt`
+on Linux, or compare `Get-FileHash -Algorithm SHA256` output with the matching entry on Windows.
+
+### Luckfox board (`.tar.gz`)
+
+`luckfox-pcmon-v1.0.0-luckfox-armhf-board.tar.gz` contains a static ARM hard-float
+executable built on Ubuntu with `gcc-arm-linux-gnueabihf` (`arm-linux-gnueabihf-gcc -static`).
+Use it on the Luckfox Pico Mini B (RV1103). Connect the board over USB RNDIS and verify that
+its stock address `172.32.0.93` is reachable. If you set a static IPv4 address on the PC's
+RNDIS adapter, `172.32.0.100` with mask `255.255.255.0` is an example. Use an unused address
+in the board's subnet.
+
+Enable SPI0 in the board firmware before starting pcmon. Copy the archive to the board,
+SSH in as root, and run these commands from the directory containing the archive. The
+SPI backend needs `/dev/spidev0.0` and sysfs GPIO support.
+
+```sh
+tar -xzf luckfox-pcmon-v1.0.0-luckfox-armhf-board.tar.gz
+if [ -x /etc/init.d/S99pcmon ]; then /etc/init.d/S99pcmon stop; fi
+mkdir -p /etc/pcmon
+cp pcmon /usr/bin/pcmon
+cp scripts/S99pcmon scripts/S99overlay /etc/init.d/
+cp board/dts/st7789-fbtft.dts /etc/pcmon/
+chmod 755 /usr/bin/pcmon /etc/init.d/S99pcmon /etc/init.d/S99overlay
+```
+
+For the framebuffer backend, your firmware needs fbtft/ST7789 support, the Luckfox
+configfs overlay interface, and the GPIO1 phandle expected by the included DTS. With
+`dtc` installed on the board, compile and load the overlay before starting the service:
+
+```sh
+dtc -q -I dts -O dtb -o /etc/pcmon/st7789-fbtft.dtbo /etc/pcmon/st7789-fbtft.dts &&
+  /etc/init.d/S99overlay start && /etc/init.d/S99pcmon start
+```
+
+For SPI, leave the DTBO absent. To switch back from framebuffer, stop pcmon, unload the
+overlay, and move the DTBO aside so it will not load on the next boot:
+
+```sh
+/etc/init.d/S99pcmon stop && /etc/init.d/S99overlay stop &&
+  mv /etc/pcmon/st7789-fbtft.dtbo /etc/pcmon/st7789-fbtft.dtbo.disabled
+```
+
+Once `/dev/spidev0.0` is available, run `/etc/init.d/S99pcmon start` to start with SPI.
+If you changed the board's RNDIS IPv4 address, put the new address on one line in
+`/etc/pcmon/listen-ip` before starting the service. A manual start can also pass `pcmon -a <board-ip>`.
+
+### Windows PC (`.zip`)
+
+Extract `luckfox-pcmon-v1.0.0-windows-pc.zip`, install Python 3.11 or later, and follow
+[Run the PC side](#run-the-pc-side) to install dependencies and start the sender. If the
+board uses a custom address, set `--host` or `PCMON_HOST` to that address.
+Without MSI Afterburner readings, CPU temperature, power and clock show `--`. Without
+working NVML, GPU and VRAM readings show `--`. CPU usage, memory and network readings
+are still available through psutil.
+
+See [CHANGELOG.md](CHANGELOG.md) for release changes.
+
 ## How it works
 
 ```
@@ -62,7 +126,7 @@ Frames are binary, big-endian, and carry a CRC-16/CCITT-FALSE checksum:
 There are five frame types: hardware status (26 byte payload), sensors (power, clock, fan),
 image chunk, image commit, and display mode. Unknown types with a valid CRC are skipped
 rather than treated as errors, so the PC side can grow new frame types without breaking an
-old board binary. The full field tables are in [docs/design.md](docs/design.md).
+old board binary. The full field tables are in [docs/design.md](https://github.com/Selenyc/luckfox-pcmon/blob/main/docs/design.md).
 
 The display has two backends, selected with `-b`:
 
@@ -72,9 +136,9 @@ The display has two backends, selected with `-b`:
 
 ## Build and deploy the board side
 
-The board binary is cross-compiled and statically linked (the board uses uClibc). The
-toolchain `arm-linux-gnueabihf-gcc` comes from the Luckfox SDK. `make test` only needs a
-host gcc, so any Linux environment with gcc works for the unit tests.
+The board binary is cross-compiled and statically linked. Use `arm-linux-gnueabihf-gcc`
+on Linux or WSL, as in the release build, or set `CROSS` to your compatible SDK toolchain
+prefix. `make test` uses the host GCC with ASan and UBSan.
 
 ```bash
 cd board
@@ -83,7 +147,8 @@ make             # cross-compile board/pcmon
 make deploy      # copy binary, init scripts and overlay source to the board, then restart
 ```
 
-`make deploy` defaults to `root@172.32.0.93`. If you changed the board's address:
+`make deploy` defaults to `root@172.32.0.93`. For a custom address, configure
+`/etc/pcmon/listen-ip` on the board and override the SSH target:
 
 ```bash
 make deploy BOARD=root@<ip>
@@ -101,8 +166,8 @@ pcmon -b spi -s 10000000       # SPI backend only: bus speed in Hz
 pcmon -b fb -B 100             # benchmark: draw 100 frames of fake data, print timings, exit
 ```
 
-The supervisor restarts pcmon within 2 seconds if it dies. To fall back to the SPI backend
-for good, delete `/etc/pcmon/st7789-fbtft.dtbo` and reboot.
+The supervisor restarts pcmon after 2 seconds if it exits. The SPI fallback steps are in
+[Install from Releases](#install-from-releases).
 
 ## Run the PC side
 
@@ -129,8 +194,8 @@ powershell -File install_autostart.ps1 -Uninstall
 | `--log` | | console | Log file path |
 | `-v` | | off | Log every frame |
 
-About `--bind`: the default is to not bind a source address, because `172.32.0.100` only
-exists on the machine that has the USB adapter, and binding to a missing address fails
+About `--bind`: the sender leaves the source address unset by default. `172.32.0.100`
+is an example PC RNDIS address. Binding to an address your adapter does not have fails
 immediately with WinError 10049. If your network has a transparent proxy, it will happily
 accept connections to `172.32.x.x` and throw the data away, so the program would look
 connected while the board shows nothing. Set `--bind` to your own USB adapter address in
@@ -199,7 +264,8 @@ The code is MIT licensed, see [LICENSE](LICENSE).
 `board/src/font.h` is generated, not hand written. `pc/gen_font.py` renders ASCII 32-126
 from an open source monospaced font into two bitmap sets, 8x16 and 16x32. The checked-in
 file was generated from **Cascadia Mono**, which is licensed under the SIL Open Font
-License 1.1. The font file itself is not redistributed in this repository.
+License 1.1. The board archive includes `THIRD_PARTY_NOTICES.md` with the copyright and
+license text. [Third-party notices](https://github.com/Selenyc/luckfox-pcmon/blob/main/THIRD_PARTY_NOTICES.md)
 
 To regenerate the header with another font:
 

@@ -1,8 +1,8 @@
 /*
  * pcmon - 接收电脑发来的硬件状态，显示在 ST7789 屏上
  *
- * 用法：pcmon [-b spi|fb] [-p 端口] [-s SPI频率Hz] [-t 断线判定秒数] [-B 帧数]
- *   默认 -b spi -p 9000 -s 10000000 -t 3
+ * 用法：pcmon [-b spi|fb] [-a 监听IPv4] [-p 端口] [-s SPI频率Hz] [-t 断线判定秒数] [-B 帧数]
+ *   默认 -b spi -a 172.32.0.93 -p 9000 -s 10000000 -t 3
  *   -b fb 用内核 fbtft 驱动的 /dev/fb0（需要先加载设备树 overlay）
  *   -B N  性能测试：用假数据连续画 N 帧，打印每帧耗时和 CPU 占用后退出
  *
@@ -31,7 +31,8 @@
 #include "protocol.h"
 #include "ui.h"
 
-#define PCMON_VERSION "0.5"
+#define PCMON_VERSION "1.0.0"
+#define DEFAULT_LISTEN_IP "172.32.0.93"
 /* 温度告警阈值（℃）和回差，CPU、GPU 共用 */
 #define TEMP_WARN 75
 #define TEMP_HOT 85
@@ -54,7 +55,7 @@ static long long now_ms(void)
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static int listen_on(int port)
+static int listen_on(struct in_addr ip, int port)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -67,7 +68,7 @@ static int listen_on(int port)
     struct sockaddr_in addr = {
         .sin_family = AF_INET,
         .sin_port = htons((uint16_t)port),
-        .sin_addr.s_addr = htonl(INADDR_ANY),
+        .sin_addr = ip,
     };
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 2) < 0) {
         perror("bind/listen");
@@ -391,6 +392,7 @@ static int positive_arg(const char *s, int base, unsigned long limit, unsigned l
 int main(int argc, char **argv)
 {
     int port = 9000, timeout_s = 3, opt, bench = 0;
+    const char *listen_ip = DEFAULT_LISTEN_IP;
     lcd_config_t lcd = {
         .backend = LCD_BACKEND_SPI,
         .spi_dev = "/dev/spidev0.0",
@@ -400,7 +402,7 @@ int main(int argc, char **argv)
         .fb_dev = "/dev/fb0",
     };
 
-    while ((opt = getopt(argc, argv, "b:p:s:t:B:")) != -1) {
+    while ((opt = getopt(argc, argv, "b:a:p:s:t:B:")) != -1) {
         unsigned long value;
         switch (opt) {
         case 'b':
@@ -410,6 +412,9 @@ int main(int argc, char **argv)
                 lcd.backend = LCD_BACKEND_SPI;
             else
                 goto usage;
+            break;
+        case 'a':
+            listen_ip = optarg;
             break;
         case 'p':
             if (positive_arg(optarg, 10, UINT16_MAX, &value)) goto usage;
@@ -432,6 +437,12 @@ int main(int argc, char **argv)
         }
     }
 
+    struct in_addr listen_addr;
+    if (inet_pton(AF_INET, listen_ip, &listen_addr) != 1) {
+        fprintf(stderr, "无效的监听 IPv4 地址: %s\n", listen_ip);
+        return 1;
+    }
+
     /* 输出重定向到日志文件时默认是全缓冲，改成行缓冲，每行立刻写进日志 */
     setvbuf(stdout, NULL, _IOLBF, 0);
 
@@ -450,8 +461,9 @@ int main(int argc, char **argv)
         return result;
     }
 
-    int lfd = listen_on(port);
+    int lfd = listen_on(listen_addr, port);
     if (lfd < 0) {
+        fprintf(stderr, "无法监听 %s:%d\n", listen_ip, port);
         lcd_close();
         return 1;
     }
@@ -465,9 +477,9 @@ int main(int argc, char **argv)
         return 1;
     }
     if (lcd.backend == LCD_BACKEND_FB)
-        printf("pcmon %s 启动，监听端口 %d，后端 fb（%s）\n", PCMON_VERSION, port, lcd.fb_dev);
+        printf("pcmon %s 启动，监听 %s:%d，后端 fb（%s）\n", PCMON_VERSION, listen_ip, port, lcd.fb_dev);
     else
-        printf("pcmon %s 启动，监听端口 %d，后端 spi（%u Hz）\n", PCMON_VERSION, port, (unsigned)lcd.spi_hz);
+        printf("pcmon %s 启动，监听 %s:%d，后端 spi（%u Hz）\n", PCMON_VERSION, listen_ip, port, (unsigned)lcd.spi_hz);
 
     static parser_t parser; /* 2KB 缓冲，放静态区 */
     static frame_t frame;
@@ -579,6 +591,6 @@ int main(int argc, char **argv)
     return result;
 
 usage:
-    fprintf(stderr, "用法: %s [-b spi|fb] [-p 端口] [-s SPI频率Hz] [-t 断线秒数] [-B 帧数]\n", argv[0]);
+    fprintf(stderr, "用法: %s [-b spi|fb] [-a 监听IPv4] [-p 端口] [-s SPI频率Hz] [-t 断线秒数] [-B 帧数]\n", argv[0]);
     return 2;
 }

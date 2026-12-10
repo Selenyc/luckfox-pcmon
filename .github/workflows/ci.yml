@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  board:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install the ARM toolchain and device tree compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabihf device-tree-compiler
+      - name: Run board tests with ASan and UBSan
+        env:
+          UBSAN_OPTIONS: halt_on_error=1
+        run: make -C board test
+      - name: Cross-compile and verify the board binary and overlay
+        shell: bash
+        run: |
+          make -C board
+          file board/pcmon
+          elf=$(readelf -h -A -l board/pcmon)
+          printf '%s\n' "$elf"
+          grep -Eq 'Class:[[:space:]]+ELF32' <<< "$elf"
+          grep -Eq 'Machine:[[:space:]]+ARM$' <<< "$elf"
+          grep -Eq 'Flags:.*hard-float ABI' <<< "$elf"
+          if grep -Eq '^[[:space:]]+(INTERP|DYNAMIC)[[:space:]]' <<< "$elf"; then
+            echo "::error::Expected a statically linked ARM executable"
+            exit 1
+          fi
+          dtc -q -I dts -O dtb -o "$RUNNER_TEMP/st7789-fbtft.dtbo" board/dts/st7789-fbtft.dts
+      - name: Package the board binary
+        shell: bash
+        run: python3 scripts/pack_release.py --tag "v$(cat VERSION)" --board-bin board/pcmon --board-only
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-board
+          path: |
+            dist-release/*.tar.gz
+            dist-release/SHA256SUMS.txt
+          if-no-files-found: error
+
+  pc:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4.9.1
+        with:
+          python-version: '3.11'
+      - name: Install Python dependencies
+        run: python -m pip install -r pc/requirements.txt
+      - name: Run PC unit tests
+        run: python -m unittest discover -s pc -v
+      - name: Package the Windows Python runtime files
+        run: python scripts/pack_release.py --tag "v$((Get-Content VERSION -Raw).Trim())"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-pc
+          path: |
+            dist-release/*.zip
+            dist-release/SHA256SUMS.txt
+          if-no-files-found: error

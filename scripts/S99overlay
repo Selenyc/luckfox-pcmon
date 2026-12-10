@@ -25,19 +25,20 @@ log() {
 
 start() {
 	[ -f "$DTBO" ] || { log "没有 $DTBO，跳过（pcmon 用 spi 后端）"; return 0; }
-	[ -d "$OVL" ] && { log "已加载"; return 0; }
+	if [ ! -d "$OVL" ]; then
+		ph=$(od -An -tx1 "$GPIO1_NODE/phandle" 2>/dev/null | tr -d ' \n')
+		if [ "$ph" != "$GPIO1_PHANDLE" ]; then
+			log "GPIO1 的 phandle 是 '$ph'，不是 $GPIO1_PHANDLE（固件变了？），不加载"
+			return 1
+		fi
 
-	ph=$(od -An -tx1 "$GPIO1_NODE/phandle" 2>/dev/null | tr -d ' \n')
-	if [ "$ph" != "$GPIO1_PHANDLE" ]; then
-		log "GPIO1 的 phandle 是 '$ph'，不是 $GPIO1_PHANDLE（固件变了？），不加载"
-		return 1
-	fi
-
-	mkdir "$OVL" && cat "$DTBO" >"$OVL/dtbo" && echo 1 >"$OVL/status"
-	if [ "$(cat "$OVL/status" 2>/dev/null)" != "1" ]; then
-		log "加载失败，撤回"
-		rmdir "$OVL" 2>/dev/null
-		return 1
+		mkdir "$OVL" || return 1
+		if ! { cat "$DTBO" >"$OVL/dtbo" && echo 1 >"$OVL/status" &&
+			[ "$(cat "$OVL/status")" = "1" ]; }; then
+			log "加载失败，撤回"
+			stop || log "撤回失败，请检查 $OVL"
+			return 1
+		fi
 	fi
 
 	# 驱动 probe 是异步的，最多等 3 秒
@@ -47,7 +48,8 @@ start() {
 		i=$((i + 1))
 	done
 	if [ ! -e /dev/fb0 ]; then
-		log "overlay 已加载但没有出现 /dev/fb0，看 dmesg | grep fb_st7789"
+		log "overlay 未生成 /dev/fb0，撤回；请检查 dmesg | grep fb_st7789"
+		stop || log "撤回失败，请检查 $OVL"
 		return 1
 	fi
 

@@ -10,6 +10,14 @@ param([switch]$Uninstall)
 
 $ErrorActionPreference = 'Stop'
 $TaskName = 'pcmon-sender'
+
+if ($Uninstall) {
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    Write-Output "已删除计划任务 $TaskName"
+    return
+}
+
 $PcDir = $PSScriptRoot
 $LogDir = Join-Path (Split-Path $PcDir -Parent) 'logs'
 # 注意：不能用 .venv\Scripts\pythonw.exe——uv 生成的它和 python.exe 是同一个文件，
@@ -18,13 +26,6 @@ $VenvCfg = Join-Path $PcDir '.venv\pyvenv.cfg'
 if (-not (Test-Path $VenvCfg)) { throw "找不到 $VenvCfg，先建虚拟环境" }
 $PyHome = ((Get-Content $VenvCfg | Where-Object { $_ -match '^home\s*=' }) -replace '^home\s*=\s*', '').Trim()
 $Pythonw = Join-Path $PyHome 'pythonw.exe'
-
-if ($Uninstall) {
-    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
-    Write-Output "已删除计划任务 $TaskName"
-    return
-}
 
 if (-not (Test-Path $Pythonw)) { throw "找不到 $Pythonw，先建虚拟环境" }
 New-Item -ItemType Directory -Force $LogDir | Out-Null
